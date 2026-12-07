@@ -1,0 +1,50 @@
+name: docker-oidc-probe
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request GitHub OIDC token and call Docker token exchange
+        shell: bash
+        run: |
+          set -u
+          get_token() {
+            curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$1" | jq -r .value
+          }
+          claims() {
+            p=$(echo "$1" | cut -d. -f2 | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+            echo "$p" | base64 -d | jq -c '{iss,aud,sub,repository_owner,enterprise,enterprise_id,runner_environment}'
+          }
+          exchange() {
+            echo "--- $1"
+            curl -sS -o body.json -w "HTTP %{http_code}\n" -X POST https://identity.docker.com/oauth/token \
+              -H 'Content-Type: application/x-www-form-urlencoded' \
+              --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+              --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token' \
+              --data-urlencode "subject_token=$2" \
+              --data-urlencode "connection_id=$3" \
+              --data-urlencode 'expires_in=3600'
+            cat body.json; echo
+          }
+          GOOD=$(get_token https://identity.docker.com)
+          WRONGAUD=$(get_token https://example.invalid)
+          echo "Token claims (audience https://identity.docker.com):"; claims "$GOOD"
+          echo "OIDC discovery issuer:"; curl -sS "$(echo "$GOOD" | cut -d. -f2 | tr '_-' '/+' | { read p; while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done; echo "$p"; } | base64 -d | jq -r .iss)/.well-known/openid-configuration" | jq -c '{issuer,jwks_uri}'
+          RANDOM_UUID=$(cat /proc/sys/kernel/random/uuid)
+          exchange "A: valid token, random connection_id" "$GOOD" "$RANDOM_UUID"
+          exchange "B: wrong-audience token, random connection_id" "$WRONGAUD" "$RANDOM_UUID"
+          exchange "C: garbage token, random connection_id" "not.a.jwt" "$RANDOM_UUID"
+          exchange "D: valid token, no connection_id" "$GOOD" ""
+      - name: docker/login-action with Docker Hub OIDC (random connection ID)
+        continue-on-error: true
+        uses: docker/login-action@v4
+        with:
+          username: wechuli
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: 3f1c2b4e-9a7d-4c1e-8b2a-5d6e7f8a9b0c
